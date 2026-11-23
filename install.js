@@ -140,7 +140,8 @@ function install(t, a) {
   let s = withoutOurHook(readJson(t.settingsFile));
   const prevStatus = s.statusLine && s.statusLine.command;
   if (prevStatus && !prevStatus.includes(STATUS_MARK)) console.log('기존 statusLine 설정을 교체합니다 (이전 값은 .bak 에 있음): ' + prevStatus);
-  s.statusLine = { type: 'command', command: nodeCmd(path.join(t.installDir, 'statusline.cjs')), padding: 0 };
+  // refreshInterval: 창 크기 변경은 갱신 시점이 아니므로 2초마다 다시 실행해 바뀐 높이(1줄·3줄 모드)를 반영
+  s.statusLine = { type: 'command', command: nodeCmd(path.join(t.installDir, 'statusline.cjs')), padding: 0, refreshInterval: 2 };
   if (a.codexUpdate) {
     s.hooks = s.hooks || {};
     s.hooks.SessionStart = [...(s.hooks.SessionStart || []), {

@@ -32,7 +32,7 @@ Claude Code 상태 표시줄과 Codex CLI 자동 업데이트 훅.
 
 - 🧠 컨텍스트, ⏳ 5시간 한도, 📅 7일 한도 사용률만 색과 함께 표시
 - 업데이트가 있으면 줄 끝에 `⬆`만 표시(명령은 창을 키우면 보임)
-- 크기는 Claude Code가 넘겨주는 `COLUMNS`·`LINES`로 판단하며, 창 크기를 바꾼 뒤 다음 갱신 때 반영
+- 크기는 Claude Code가 넘겨주는 `COLUMNS`·`LINES`로 판단합니다. 창 크기 변경은 Claude Code의 갱신 시점이 아니어서, 설치 스크립트가 `statusLine.refreshInterval`을 2초로 넣어 2초 안에 반영되게 합니다(최소 1초)
 - 기준값은 `statusline.cjs`의 `COMPACT_MAX_COLS`(80), `COMPACT_MAX_LINES`(25)에서 변경
 
 ### 아주 낮은 터미널 (1줄 모드)
