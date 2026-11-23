@@ -26,6 +26,9 @@ const CODEX_UPDATE_CMD = process.platform === 'win32' ? 'PATH="/c/Windows/System
 const BAR = 20;
 // 터미널이 이보다 작으면 블록마다 한 줄로 줄여 3줄로 보여 준다 (Claude Code가 COLUMNS·LINES로 현재 크기를 넘겨준다)
 const COMPACT_MAX_COLS = 80, COMPACT_MAX_LINES = 25;
+// 이보다 낮은 터미널은 한 줄로 줄인다(Claude Code가 아래 영역을 잘라 백그라운드 작업 표시까지 가려지는 것을 막음)
+const TINY_MAX_LINES = 15;
+const isTiny = () => { const rows = +process.env.LINES; return rows > 0 && rows < TINY_MAX_LINES; };
 const isCompact = () => {
   const cols = +process.env.COLUMNS, rows = +process.env.LINES;
   return (cols > 0 && cols < COMPACT_MAX_COLS) || (rows > 0 && rows < COMPACT_MAX_LINES);
@@ -37,8 +40,9 @@ process.stdin.on('end', () => {
   let j = {};
   try { j = JSON.parse(raw || '{}'); } catch {}
   const versions = readVersions();
-  const compact = isCompact();
-  const lines = [headerLine(j), ...claudeBlock(j, versions, compact), ...codexBlock(versions, compact)];
+  const compact = isTiny() ? 'tiny' : isCompact();
+  const blocks = [...claudeBlock(j, versions, compact), ...codexBlock(versions, compact)];
+  const lines = compact === 'tiny' ? [[headerLine(j, true), ...blocks].join(WHITE + BOLD + ' │ ' + RESET)] : [headerLine(j), ...blocks];
   process.stdout.write(lines.join('\n'));
 });
 
@@ -91,18 +95,18 @@ const blockBody = rows => rows.map((r, i) => WHITE + BOLD + (i === rows.length -
 const shownPct = (pct, resetsAt) => (pct == null ? null : resetsAt && resetsAt < Date.now() / 1000 ? 0 : Math.round(pct));
 const miniItem = (icon, p, empty) => icon + ' ' + (p == null ? WHITE + String(empty).padStart(3) + ' ' + RESET : pctText(p));
 const compactLine = (color, icon, model, items, update) =>
-  color + BOLD + icon + RESET + ' ' + WHITE + modelText(model) + RESET + WHITE + BOLD + ' │' + RESET + ' ' + items.join('  ')
+  color + BOLD + icon + RESET + ' ' + (model == null ? '' : WHITE + modelText(model) + RESET + WHITE + BOLD + ' │' + RESET + ' ') + items.join('  ')
   + (update ? '  ' + PURPLE + '⬆' + RESET : '');
 
 // ───────────── 1줄: 프로젝트·브랜치·경과 시간 ─────────────
-function headerLine(j) {
+function headerLine(j, short) {
   const ws = j.workspace || {};
   const root = ws.project_dir || j.cwd || process.cwd();
   const parts = [BLUE + '📁 ' + path.basename(root) + RESET];
   const g = gitInfo(root);
   if (g) parts.push(GREEN + '🌿 ' + g.branch + RESET + (g.dirty ? ' ' + YELLOW + '●' + g.dirty + RESET : ''));
   const ms = j.cost && j.cost.total_duration_ms;
-  if (ms != null) parts.push(WHITE + '⏱ ' + dur(ms) + RESET);
+  if (ms != null && !short) parts.push(WHITE + '⏱ ' + dur(ms) + RESET);
   return parts.join(' │ ');
 }
 
@@ -176,7 +180,7 @@ function claudeBlock(j, versions, compact) {
   ];
   const upd = claudeUpdateHint(j.version, versions);
   if (compact) {
-    return [compactLine(ORANGE, '✻', model, [miniItem('🧠', pct, '-'),
+    return [compactLine(ORANGE, '✻', compact === 'tiny' ? null : model, [miniItem('🧠', pct, '-'),
       miniItem('⏳', shownPct(r5.used_percentage, r5.resets_at), '?'), miniItem('📅', shownPct(r7.used_percentage, r7.resets_at), '?')], upd)];
   }
   if (upd) rows.push(upd);
@@ -208,7 +212,7 @@ function codexBlock(versions, compact) {
   const { codexInstalled, codexLatest } = versions;
   const hasUpdate = codexInstalled && codexLatest && isNewer(codexLatest, codexInstalled);
   if (compact) {
-    return [compactLine(CODEX_TEAL, '◈', codexModel(), [miniItem('⏳', shownPct(p.used_percent, p.resets_at), '?'),
+    return [compactLine(CODEX_TEAL, '◈', compact === 'tiny' ? null : codexModel(), [miniItem('⏳', shownPct(p.used_percent, p.resets_at), '?'),
       miniItem('📅', shownPct(s.used_percent, s.resets_at), '?')], hasUpdate)];
   }
   if (hasUpdate) {

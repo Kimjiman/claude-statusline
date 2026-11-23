@@ -35,6 +35,17 @@ Claude Code 상태 표시줄과 Codex CLI 자동 업데이트 훅.
 - 크기는 Claude Code가 넘겨주는 `COLUMNS`·`LINES`로 판단하며, 창 크기를 바꾼 뒤 다음 갱신 때 반영
 - 기준값은 `statusline.cjs`의 `COMPACT_MAX_COLS`(80), `COMPACT_MAX_LINES`(25)에서 변경
 
+### 아주 낮은 터미널 (1줄 모드)
+
+터미널 높이가 15줄 미만이면 한 줄로 줄입니다. 높이가 낮으면 Claude Code가 입력창 아래 영역을 잘라 상태 표시줄 뒷부분과 백그라운드 작업 표시가 가려지기 때문입니다.
+
+```
+📁 my-project │ 🌿 main ●3 │ ✻ 🧠  37%  ⏳  21%  📅  41% │ ◈ ⏳   0%  📅  80%  ⬆
+```
+
+- 모델 이름과 세션 경과 시간은 빼고 사용률만 표시
+- 기준값은 `statusline.cjs`의 `TINY_MAX_LINES`(15)에서 변경
+
 ## 요구 사항
 
 - Node.js (Claude Code가 쓰는 것과 같은 것으로 충분)
