@@ -1,5 +1,5 @@
 // Claude Code 상태 표시줄 (install.js가 settings.json의 statusLine에 등록)
-// 📁 프로젝트 │ 🌿 브랜치 ●미커밋 │ ⏱ 경과 시간
+// 📁 프로젝트 │ 🌿 브랜치 ●미커밋 ↑안 올린 커밋 ↓안 받은 커밋 │ ⏱ 경과 시간
 // ╭─ ✻ Claude │ 모델 (effort)        ← 이름만 주황 굵게, 테두리는 흰색
 // │ 🧠 Context / ⏳ 5H / 📅 7D 막대
 // ╰ 업데이트(있을 때만)
@@ -119,13 +119,16 @@ function headerLine(j, short) {
   const root = ws.project_dir || j.cwd || process.cwd();
   const parts = [BLUE + '📁 ' + path.basename(root) + RESET];
   const g = gitInfo(root);
-  if (g) parts.push(GREEN + '🌿 ' + g.branch + RESET + (g.dirty ? ' ' + YELLOW + '●' + g.dirty + RESET : ''));
+  if (g) {
+    parts.push(GREEN + '🌿 ' + g.branch + RESET + (g.dirty ? ' ' + YELLOW + '●' + g.dirty + RESET : '')
+      + (g.ahead ? ' ' + CYAN + '↑' + g.ahead + RESET : '') + (g.behind ? ' ' + CYAN + '↓' + g.behind + RESET : ''));
+  }
   const ms = j.cost && j.cost.total_duration_ms;
   if (ms != null && !short) parts.push(WHITE + '⏱ ' + dur(ms) + RESET);
   return parts.join(' │ ');
 }
 
-// 브랜치와 미커밋 파일 수. git 호출은 프로젝트별로 5초 캐시(여러 프로젝트의 세션이 캐시 파일 하나를 같이 쓴다)
+// 브랜치, 미커밋 파일 수, 원격과의 커밋 차이. git 호출은 프로젝트별로 5초 캐시(여러 프로젝트의 세션이 캐시 파일 하나를 같이 쓴다)
 function gitInfo(dir) {
   const now = Date.now();
   const c = (loadCache().git || {})[dir];
@@ -138,7 +141,9 @@ function gitInfo(dir) {
     const head = (lines[0] || '').replace(/^## /, '');
     const branch = head.startsWith('No commits yet on ') ? head.slice(18)
       : head.startsWith('HEAD (no branch)') ? 'detached' : head.split('...')[0];
-    info = { branch, dirty: lines.length - 1 };
+    // 원격 브랜치와의 차이: "## main...origin/main [ahead 2, behind 1]" (behind는 마지막 fetch 기준)
+    const track = head.match(/\[(?:ahead (\d+))?(?:, )?(?:behind (\d+))?\]$/) || [];
+    info = { branch, dirty: lines.length - 1, ahead: +track[1] || 0, behind: +track[2] || 0 };
   } catch {}
   // 하루 넘게 안 쓴 프로젝트 항목(과 옛 형식의 값)은 버린다
   const git = {};
