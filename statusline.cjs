@@ -23,6 +23,8 @@ const saveCache = patch => { try { fs.writeFileSync(CACHE, JSON.stringify({ ...l
 const CODEX_HOME = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
 // Windows의 Git Bash에서는 GNU tar가 먼저 잡혀 Codex 설치가 실패하므로 System32를 PATH 앞에 둔다
 const CODEX_UPDATE_CMD = process.platform === 'win32' ? 'PATH="/c/Windows/System32:$PATH" codex update' : 'codex update';
+// 최근 Codex 세션이 이 기간 안에 없으면 Codex 블록을 숨긴다(안 쓰는 동안 자리만 차지하지 않게). 다시 쓰면 저절로 돌아온다
+const CODEX_IDLE_DAYS = 7;
 const BAR = 20;
 // 터미널이 이보다 작으면 블록마다 한 줄로 줄여 3줄로 보여 준다 (Claude Code가 COLUMNS·LINES로 현재 크기를 넘겨준다)
 const COMPACT_MAX_COLS = 80, COMPACT_MAX_LINES = 25;
@@ -47,6 +49,19 @@ process.stdin.on('end', () => {
 });
 
 // ───────────── 공통 ─────────────
+// 파일 끝 maxBytes만 읽어 줄 단위로 나눈다 (중간에서 잘린 첫 줄은 JSON 파싱에서 걸러진다)
+function tailLines(file, maxBytes) {
+  try {
+    const fd = fs.openSync(file, 'r');
+    try {
+      const size = fs.fstatSync(fd).size;
+      const len = Math.min(size, maxBytes);
+      const buf = Buffer.alloc(len);
+      fs.readSync(fd, buf, 0, len, size - len);
+      return buf.toString('utf8').split('\n');
+    } finally { fs.closeSync(fd); }
+  } catch { return []; }
+}
 const k = n => (n >= 1e6 ? +(n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? Math.round(n / 1e3) + 'k' : String(n));
 const pctColor = p => (p < 50 ? GREEN : p < 80 ? YELLOW : RED);
 const pad2 = n => String(n).padStart(2, '0');
@@ -110,20 +125,28 @@ function headerLine(j, short) {
   return parts.join(' │ ');
 }
 
-// 브랜치와 미커밋 파일 수. git 호출은 5초 캐시
+// 브랜치와 미커밋 파일 수. git 호출은 프로젝트별로 5초 캐시(여러 프로젝트의 세션이 캐시 파일 하나를 같이 쓴다)
 function gitInfo(dir) {
-  const c = loadCache().git;
-  if (c && c.dir === dir && Date.now() - c.at < 5000) return c.info;
+  const now = Date.now();
+  const c = (loadCache().git || {})[dir];
+  if (c && typeof c.at === 'number' && now - c.at < 5000) return c.info;
   let info = null;
   try {
-    const out = String(cp.execSync('git status --porcelain=v1 -b', { cwd: dir, timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true }));
+    // --no-optional-locks: index.lock을 잡지 않아 동시에 도는 다른 git 명령과 부딪히지 않는다
+    const out = String(cp.execSync('git --no-optional-locks status --porcelain=v1 -b', { cwd: dir, timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true }));
     const lines = out.split('\n').filter(Boolean);
     const head = (lines[0] || '').replace(/^## /, '');
     const branch = head.startsWith('No commits yet on ') ? head.slice(18)
       : head.startsWith('HEAD (no branch)') ? 'detached' : head.split('...')[0];
     info = { branch, dirty: lines.length - 1 };
   } catch {}
-  saveCache({ git: { dir, at: Date.now(), info } });
+  // 하루 넘게 안 쓴 프로젝트 항목(과 옛 형식의 값)은 버린다
+  const git = {};
+  for (const [d, v] of Object.entries(loadCache().git || {})) {
+    if (v && typeof v.at === 'number' && now - v.at < 86400000) git[d] = v;
+  }
+  git[dir] = { at: Date.now(), info };
+  saveCache({ git });
   return info;
 }
 
@@ -138,23 +161,24 @@ function claudeBlock(j, versions, compact) {
   const cu = cw.current_usage;
   if (cu) used = (cu.input_tokens || 0) + (cu.cache_creation_input_tokens || 0) + (cu.cache_read_input_tokens || 0);
   if (used == null && j.transcript_path) {
-    try {
-      const lines = fs.readFileSync(j.transcript_path, 'utf8').trim().split('\n');
-      for (let i = lines.length - 1; i >= 0; i--) {
-        const row = JSON.parse(lines[i]);
-        // 압축 직후: 아직 API 호출 전이라 usage가 없으므로 압축 결과 토큰 수를 쓴다
-        if (row.type === 'system' && row.subtype === 'compact_boundary') {
-          const post = row.compactMetadata && row.compactMetadata.postTokens;
-          if (post != null) used = post;
-          break;
-        }
-        const u = row.message && row.message.usage;
-        if (u && !row.isSidechain) {
-          used = (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0);
-          break;
-        }
+    // 기록 파일은 수십 MB가 될 수 있어 끝 2MB만 읽는다. 쓰는 중이라 깨진 줄은 건너뛴다
+    const lines = tailLines(j.transcript_path, 2 * 1024 * 1024);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      let row;
+      try { row = JSON.parse(lines[i]); } catch { continue; }
+      if (!row) continue;
+      // 압축 직후: 아직 API 호출 전이라 usage가 없으므로 압축 결과 토큰 수를 쓴다
+      if (row.type === 'system' && row.subtype === 'compact_boundary') {
+        const post = row.compactMetadata && row.compactMetadata.postTokens;
+        if (post != null) used = post;
+        break;
       }
-    } catch {}
+      const u = row.message && row.message.usage;
+      if (u && !row.isSidechain) {
+        used = (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0);
+        break;
+      }
+    }
   }
   // 창 크기를 못 받았는데 200k를 넘었다면 1M 창으로 본다
   if (!cw.context_window_size && used > size) size = 1e6;
@@ -202,8 +226,8 @@ function claudeUpdateHint(running, v) {
 
 // ───────────── Codex 블록 ─────────────
 function codexBlock(versions, compact) {
-  if (!fs.existsSync(CODEX_HOME)) return [];
-  const rl = codexRateLimits() || {};
+  if (!codexActive()) return [];
+  const rl = codexSessionInfo().rl || {};
   const p = rl.primary || {}, s = rl.secondary || {};
   const rows = [
     usageRow('⏳', '5H', p.used_percent, p.resets_at, false),
@@ -221,47 +245,18 @@ function codexBlock(versions, compact) {
   return [blockHead(CODEX_TEAL, '◈', 'Codex', codexModel()), ...blockBody(rows)];
 }
 
+// 가장 최근 Codex 세션 파일이 CODEX_IDLE_DAYS 안에 수정됐는지 (~/.codex나 세션이 없으면 false)
+function codexActive() {
+  const latest = recentCodexSessions()[0];
+  return !!latest && Date.now() - latest.t < CODEX_IDLE_DAYS * 86400000;
+}
+
 // 가장 최근 Codex 세션에서 실제로 쓴 모델(turn_context)을 보여 주고, 없으면 config.toml 기본값에 default 표시
 function codexModel() {
-  const used = codexUsedModel();
+  const used = codexSessionInfo().model;
   if (used) return used;
   const def = codexDefaultModel();
   return def === '?' ? def : def + ' default';
-}
-
-function codexUsedModel() {
-  const file = latestCodexSession();
-  if (!file) return null;
-  let mtime = 0;
-  try { mtime = fs.statSync(file).mtimeMs; } catch { return null; }
-  const c = loadCache().codexUsedModel;
-  if (c && c.file === file && c.mtime === mtime && c.model) return c.model;
-  let model = readUsedModel(file);
-  // 막 시작한 세션은 turn_context가 아직 없을 수 있다 → 이전 세션에서 찾는다
-  if (!model) {
-    for (const f of recentCodexSessions(10)) {
-      if (f === file) continue;
-      model = readUsedModel(f);
-      if (model) break;
-    }
-  }
-  saveCache({ codexUsedModel: { file, mtime, model } });
-  return model;
-}
-
-function readUsedModel(file) {
-  let model = null;
-  try {
-    const lines = fs.readFileSync(file, 'utf8').split(String.fromCharCode(10));
-    for (let i = lines.length - 1; i >= 0 && !model; i--) {
-      if (!lines[i].includes('"turn_context"')) continue;
-      try {
-        const p = JSON.parse(lines[i]).payload || {};
-        if (p.model) model = p.model + (p.effort ? `(${p.effort})` : '');
-      } catch {}
-    }
-  } catch {}
-  return model;
 }
 
 function codexDefaultModel() {
@@ -274,72 +269,73 @@ function codexDefaultModel() {
   } catch { return '?'; }
 }
 
-// 가장 최근 Codex 세션 로그의 마지막 rate_limits를 읽는다 (파일 수정 시각이 같으면 캐시 사용)
-function codexRateLimits() {
-  const file = latestCodexSession();
-  if (!file) return null;
-  let mtime = 0;
-  try { mtime = fs.statSync(file).mtimeMs; } catch { return null; }
-  const c = loadCache().codexLimit;
-  if (c && c.file === file && c.mtime === mtime && c.rl) return c.rl;
-  let rl = readRateLimits(file);
-  // 막 시작한 세션은 첫 응답 전까지 rate_limits가 없다 → 이전 세션 파일에서 찾는다
-  if (!rl) {
-    for (const f of recentCodexSessions(10)) {
-      if (f === file) continue;
-      rl = readRateLimits(f);
-      if (rl) break;
-    }
+// 가장 최근 Codex 세션의 사용 한도(rate_limits)와 모델(turn_context) { rl, model }.
+// 세션 파일이 그대로면 캐시를 쓴다(못 찾은 결과도 캐시해 같은 파일을 반복해서 읽지 않는다)
+let sessionInfoMemo;
+function codexSessionInfo() {
+  if (sessionInfoMemo) return sessionInfoMemo;
+  const sessions = recentCodexSessions();
+  if (!sessions.length) return (sessionInfoMemo = {});
+  const { p: file, t: mtime } = sessions[0];
+  const c = loadCache().codexSession;
+  if (c && c.file === file && c.mtime === mtime) return (sessionInfoMemo = c);
+  // 막 시작한 세션은 첫 응답 전까지 값이 없을 수 있다 → 이전 세션에서 찾는다
+  let rl = null, model = null;
+  for (const s of sessions) {
+    const found = readSessionTail(s.p);
+    rl = rl || found.rl;
+    model = model || found.model;
+    if (rl && model) break;
   }
-  saveCache({ codexLimit: { file, mtime, rl } });
-  return rl;
+  sessionInfoMemo = { file, mtime, rl, model };
+  saveCache({ codexSession: sessionInfoMemo });
+  return sessionInfoMemo;
 }
 
-// 세션 파일 끝 512KB에서 마지막 rate_limits를 찾는다
-function readRateLimits(file) {
-  let rl = null;
-  try {
-    const fd = fs.openSync(file, 'r');
-    const size = fs.fstatSync(fd).size;
-    const len = Math.min(size, 512 * 1024);
-    const buf = Buffer.alloc(len);
-    fs.readSync(fd, buf, 0, len, size - len);
-    fs.closeSync(fd);
-    const lines = buf.toString('utf8').split('\n');
-    for (let i = lines.length - 1; i >= 0 && !rl; i--) {
-      if (!lines[i].includes('"rate_limits"')) continue;
-      try {
-        const r = JSON.parse(lines[i]).payload.rate_limits;
-        if (r && (r.primary || r.secondary)) rl = r;
-      } catch {}
-    }
-  } catch {}
-  return rl;
+// 세션 파일 끝 512KB에서 마지막 rate_limits와 turn_context를 찾는다
+function readSessionTail(file) {
+  let rl = null, model = null;
+  const lines = tailLines(file, 512 * 1024);
+  for (let i = lines.length - 1; i >= 0 && !(rl && model); i--) {
+    const wantRl = !rl && lines[i].includes('"rate_limits"');
+    const wantModel = !model && lines[i].includes('"turn_context"');
+    if (!wantRl && !wantModel) continue;
+    try {
+      const p = JSON.parse(lines[i]).payload || {};
+      if (wantRl && p.rate_limits && (p.rate_limits.primary || p.rate_limits.secondary)) rl = p.rate_limits;
+      if (wantModel && p.model) model = p.model + (p.effort ? `(${p.effort})` : '');
+    } catch {}
+  }
+  return { rl, model };
 }
 
-// sessions/YYYY/MM/DD/rollout-*.jsonl 중 가장 최근 것
-function latestCodexSession() {
-  return recentCodexSessions(1)[0] || null;
+// 수정 시각이 최근인 세션 파일 10개 [{ p, t }]. 이어서 연 세션은 처음 시작한 날짜 폴더(sessions/YYYY/MM/DD)의
+// 파일에 계속 기록되므로 폴더 날짜가 아니라 수정 시각으로 고른다.
+// 전체 탐색은 30초마다만 하고, 그 사이에는 골라 둔 파일의 수정 시각만 다시 확인한다.
+const SESSION_SCAN_MS = 30000;
+let sessionsMemo;
+function recentCodexSessions() {
+  if (sessionsMemo) return sessionsMemo;
+  const c = loadCache().codexSessions;
+  const fresh = !!c && c.home === CODEX_HOME && Array.isArray(c.paths) && Date.now() - c.at < SESSION_SCAN_MS;
+  const paths = fresh ? c.paths : allCodexSessions();
+  sessionsMemo = paths
+    .map(p => { try { return { p, t: fs.statSync(p).mtimeMs }; } catch { return null; } })
+    .filter(Boolean).sort((a, b) => b.t - a.t).slice(0, 10);
+  if (!fresh) saveCache({ codexSessions: { home: CODEX_HOME, at: Date.now(), paths: sessionsMemo.map(s => s.p) } });
+  return sessionsMemo;
 }
 
-// 최근 날짜 폴더부터 거슬러 올라가며 세션 파일을 수정 시각 역순으로 n개
-function recentCodexSessions(n) {
+// sessions/YYYY/MM/DD/*.jsonl 전체 경로
+function allCodexSessions() {
   const out = [];
   const walk = (dir, depth) => {
-    if (out.length >= n) return;
     let names;
     try { names = fs.readdirSync(dir); } catch { return; }
-    if (depth < 3) {
-      for (const d of names.filter(x => /^\d+$/.test(x)).sort().reverse()) {
-        walk(path.join(dir, d), depth + 1);
-        if (out.length >= n) return;
-      }
-      return;
+    for (const n of names) {
+      if (depth < 3) { if (/^\d+$/.test(n)) walk(path.join(dir, n), depth + 1); }
+      else if (n.endsWith('.jsonl')) out.push(path.join(dir, n));
     }
-    const files = names.filter(x => x.endsWith('.jsonl'))
-      .map(x => { const p = path.join(dir, x); let t = 0; try { t = fs.statSync(p).mtimeMs; } catch {} return { p, t }; })
-      .sort((a, b) => b.t - a.t);
-    for (const f of files) { if (out.length >= n) return; out.push(f.p); }
   };
   walk(path.join(CODEX_HOME, 'sessions'), 0);
   return out;
